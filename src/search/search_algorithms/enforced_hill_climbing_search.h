@@ -4,6 +4,8 @@
 #include "../evaluation_context.h"
 #include "../open_list.h"
 #include "../search_algorithm.h"
+#include "../utils/rng.h"
+#include "../utils/rng_options.h"
 
 #include <map>
 #include <memory>
@@ -16,41 +18,23 @@ class Options;
 }
 
 namespace enforced_hill_climbing_search {
-enum class PreferredUsage {
-    PRUNE_BY_PREFERRED,
-    RANK_PREFERRED_FIRST
-};
 
 /*
-  Enforced hill-climbing with deferred evaluation.
-
-  TODO: We should test if this lazy implementation really has any benefits over
-  an eager one. We hypothesize that both versions need to evaluate and store
-  the same states anyways.
+  Enforced hill-climbing.
 */
 class EnforcedHillClimbingSearch : public SearchAlgorithm {
-    std::unique_ptr<EdgeOpenList> open_list;
-
+    
     std::shared_ptr<Evaluator> evaluator;
-    std::vector<std::shared_ptr<Evaluator>> preferred_operator_evaluators;
-    std::set<Evaluator *> path_dependent_evaluators;
-    bool use_preferred;
-    PreferredUsage preferred_usage;
 
-    EvaluationContext current_eval_context;
-    int current_phase_start_g;
+    int current_best_h;
+    std::vector<std::pair<OperatorID, StateID>> plan_so_far;
 
-    // Statistics
-    std::map<int, std::pair<int, int>> d_counts;
-    int num_ehc_phases;
-    int last_num_expanded;
-
-    void insert_successor_into_open_list(
-        const EvaluationContext &eval_context, int parent_g, OperatorID op_id,
-        bool preferred);
-    void expand(EvaluationContext &eval_context);
-    void reach_state(const State &parent, OperatorID op_id, const State &state);
-    SearchStatus ehc();
+    /**
+     * this will take improver, and depth, follow the parent pointers back depth+1
+     * times, and then add that path to the end of plan_so_far, and get the states along it
+     * into the global state_registry
+     */
+    void extend_plan_so_far(State &improver, int depth, SearchSpace &ehc_space);
 
 protected:
     virtual void initialize() override;
@@ -58,8 +42,7 @@ protected:
 
 public:
     EnforcedHillClimbingSearch(
-        const std::shared_ptr<Evaluator> &h, PreferredUsage preferred_usage,
-        const std::vector<std::shared_ptr<Evaluator>> &preferred,
+        const std::shared_ptr<Evaluator> &h,
         OperatorCost cost_type, int bound, double max_time,
         const std::string &description, utils::Verbosity verbosity);
 

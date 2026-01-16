@@ -125,6 +125,23 @@ SearchNode SearchSpace::get_node(const State &state) {
 }
 
 void SearchSpace::trace_path(
+    const State &state, vector<OperatorID> &path, int length) const {
+    State current_state = state;
+    assert(current_state.get_registry() == &state_registry);
+    assert(path.empty());
+    while (length--) {
+        const SearchNodeInfo &info = search_node_infos[current_state];
+        if (info.creating_operator == OperatorID::no_operator) { // terminate early if made it back to initial state
+            assert(info.parent_state_id == StateID::no_state);
+            break;
+        }
+        path.push_back(info.creating_operator);
+        current_state = state_registry.lookup_state(info.parent_state_id);
+    }
+    reverse(path.begin(), path.end());
+}
+
+void SearchSpace::trace_path(
     const State &goal_state, vector<OperatorID> &path) const {
     State current_state = goal_state;
     assert(current_state.get_registry() == &state_registry);

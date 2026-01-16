@@ -3,12 +3,14 @@
 #include "../algorithms/ordered_set.h"
 #include "../evaluators/g_evaluator.h"
 #include "../evaluators/pref_evaluator.h"
-#include "../open_lists/best_first_open_list.h"
-#include "../open_lists/tiebreaking_open_list.h"
+
 #include "../plugins/plugin.h"
 #include "../task_utils/successor_generator.h"
 #include "../utils/logging.h"
 #include "../utils/system.h"
+#include "../task_utils/task_properties.h"
+
+#include <queue>
 
 using namespace std;
 using utils::ExitCode;
@@ -17,90 +19,21 @@ namespace enforced_hill_climbing_search {
 using GEval = g_evaluator::GEvaluator;
 using PrefEval = pref_evaluator::PrefEvaluator;
 
-static shared_ptr<OpenListFactory> create_ehc_open_list_factory(
-    utils::Verbosity verbosity, bool use_preferred,
-    PreferredUsage preferred_usage) {
-    /*
-      TODO: this g-evaluator should probably be set up to always
-      ignore costs since EHC is supposed to implement a breadth-first
-      search, not a uniform-cost search. So this seems to be a bug.
-    */
-    shared_ptr<Evaluator> g_evaluator =
-        make_shared<GEval>("ehc.g_eval", verbosity);
-
-    if (!use_preferred ||
-        preferred_usage == PreferredUsage::PRUNE_BY_PREFERRED) {
-        return make_shared<standard_scalar_open_list::BestFirstOpenListFactory>(
-            g_evaluator, false);
-    } else {
-        /*
-          TODO: Reduce code duplication with search_common.cc,
-          function create_astar_open_list_factory_and_f_eval.
-
-          It would probably make sense to add a factory function or
-          constructor that encapsulates this work to the tie-breaking
-          open list code.
-        */
-        vector<shared_ptr<Evaluator>> evals = {
-            g_evaluator, make_shared<PrefEval>("ehc.pref_eval", verbosity)};
-        return make_shared<tiebreaking_open_list::TieBreakingOpenListFactory>(
-            evals, false, true);
-    }
-}
-
 EnforcedHillClimbingSearch::EnforcedHillClimbingSearch(
-    const shared_ptr<Evaluator> &h, PreferredUsage preferred_usage,
-    const vector<shared_ptr<Evaluator>> &preferred, OperatorCost cost_type,
-    int bound, double max_time, const string &description,
-    utils::Verbosity verbosity)
-    : SearchAlgorithm(cost_type, bound, max_time, description, verbosity),
-      evaluator(h),
-      preferred_operator_evaluators(preferred),
-      preferred_usage(preferred_usage),
-      current_eval_context(state_registry.get_initial_state(), &statistics),
-      current_phase_start_g(-1),
-      num_ehc_phases(0),
-      last_num_expanded(-1) {
-    for (const shared_ptr<Evaluator> &eval : preferred_operator_evaluators) {
-        eval->get_path_dependent_evaluators(path_dependent_evaluators);
-    }
-    evaluator->get_path_dependent_evaluators(path_dependent_evaluators);
-
-    State initial_state = state_registry.get_initial_state();
-    for (Evaluator *evaluator : path_dependent_evaluators) {
-        evaluator->notify_initial_state(initial_state);
-    }
-    use_preferred = find(
-                        preferred_operator_evaluators.begin(),
-                        preferred_operator_evaluators.end(),
-                        evaluator) != preferred_operator_evaluators.end();
-
-    open_list =
-        create_ehc_open_list_factory(verbosity, use_preferred, preferred_usage)
-            ->create_edge_open_list();
-}
-
-void EnforcedHillClimbingSearch::reach_state(
-    const State &parent, OperatorID op_id, const State &state) {
-    for (Evaluator *evaluator : path_dependent_evaluators) {
-        evaluator->notify_state_transition(parent, op_id, state);
-    }
-}
+    const shared_ptr<Evaluator> &h,
+    OperatorCost cost_type, int bound, double max_time,
+    const string &description, utils::Verbosity verbosity)
+    : SearchAlgorithm(
+          cost_type, bound, max_time, description, verbosity),
+      evaluator(h) {}
 
 void EnforcedHillClimbingSearch::initialize() {
     assert(evaluator);
-    log << "Conducting enforced hill-climbing search, (real) bound = " << bound
-        << endl;
-    if (use_preferred) {
-        log << "Using preferred operators for "
-            << (preferred_usage == PreferredUsage::RANK_PREFERRED_FIRST
-                    ? "ranking successors"
-                    : "pruning")
-            << endl;
-    }
+    log << "Conducting enforced hill-climbing search." << endl;
 
-    bool dead_end =
-        current_eval_context.is_evaluator_value_infinite(evaluator.get());
+    State initial_state = state_registry.get_initial_state();
+    EvaluationContext current_eval_context(initial_state, &statistics);
+    bool dead_end = current_eval_context.is_evaluator_value_infinite(evaluator.get());
     statistics.inc_evaluated_states();
     print_initial_evaluator_values(current_eval_context);
 
@@ -111,129 +44,120 @@ void EnforcedHillClimbingSearch::initialize() {
         else
             utils::exit_with(ExitCode::SEARCH_UNSOLVED_INCOMPLETE);
     }
-
-    SearchNode node = search_space.get_node(current_eval_context.get_state());
-    node.open_initial();
-
-    current_phase_start_g = 0;
+    
+    plan_so_far.push_back(std::make_pair(OperatorID::no_operator, initial_state.get_id()));
+    current_best_h = current_eval_context.get_evaluator_value(evaluator.get());
 }
 
-void EnforcedHillClimbingSearch::insert_successor_into_open_list(
-    const EvaluationContext &eval_context, int parent_g, OperatorID op_id,
-    bool preferred) {
-    OperatorProxy op = task_proxy.get_operators()[op_id];
-    int succ_g = parent_g + get_adjusted_cost(op);
-    const State &state = eval_context.get_state();
-    EdgeOpenListEntry entry = make_pair(state.get_id(), op_id);
-    EvaluationContext new_eval_context(
-        eval_context, succ_g, preferred, &statistics);
-    open_list->insert(new_eval_context, entry);
-    statistics.inc_generated_ops();
-}
+void EnforcedHillClimbingSearch::extend_plan_so_far(State &improver, int depth, SearchSpace &ehc_space) {
 
-void EnforcedHillClimbingSearch::expand(EvaluationContext &eval_context) {
-    SearchNode node = search_space.get_node(eval_context.get_state());
-    int node_g = node.get_g();
+    vector<OperatorID> plan_extension;
+    ehc_space.trace_path(improver, plan_extension, depth+1);
+    State start = state_registry.lookup_state(plan_so_far.back().second);
+    for (auto op_id : plan_extension) {
+        SearchNode start_node = ehc_space.get_node(start);
+        OperatorProxy op = task_proxy.get_operators()[op_id];
+        State next = state_registry.get_successor_state(start, op);
+        SearchNode next_node = ehc_space.get_node(next);
+        next_node.open_new_node(start_node, op, get_adjusted_cost(op));
+        plan_so_far.push_back(make_pair(op_id, next.get_id()));
+        start = next;
+    }   
 
-    ordered_set::OrderedSet<OperatorID> preferred_operators;
-    if (use_preferred) {
-        for (const shared_ptr<Evaluator> &preferred_operator_evaluator :
-             preferred_operator_evaluators) {
-            collect_preferred_operators(
-                eval_context, preferred_operator_evaluator.get(),
-                preferred_operators);
-        }
-    }
-
-    if (use_preferred &&
-        preferred_usage == PreferredUsage::PRUNE_BY_PREFERRED) {
-        for (OperatorID op_id : preferred_operators) {
-            insert_successor_into_open_list(eval_context, node_g, op_id, true);
-        }
-    } else {
-        /* The successor ranking implied by RANK_BY_PREFERRED is done
-           by the open list. */
-        vector<OperatorID> successor_operators;
-        successor_generator.generate_applicable_ops(
-            eval_context.get_state(), successor_operators);
-        for (OperatorID op_id : successor_operators) {
-            bool preferred =
-                use_preferred && preferred_operators.contains(op_id);
-            insert_successor_into_open_list(
-                eval_context, node_g, op_id, preferred);
-        }
-    }
-
-    statistics.inc_expanded();
-    node.close();
 }
 
 SearchStatus EnforcedHillClimbingSearch::step() {
-    last_num_expanded = statistics.get_expanded();
-    search_progress.check_progress(current_eval_context);
 
-    if (check_goal_and_set_plan(current_eval_context.get_state())) {
-        return SOLVED;
+    StateRegistry ehc_registry(task_proxy);
+    SearchSpace ehc_space(ehc_registry, log);
+
+    int depth = 0;
+    queue<StateID> brfs;
+    if (plan_so_far.back().first == OperatorID::no_operator) { // special case for initial state
+        State initial_state = ehc_registry.get_initial_state();
+        SearchNode node = ehc_space.get_node(initial_state);
+        node.open_initial();
+        brfs.push(initial_state.get_id());
+    } else { 
+        // here get_successor_state() generates the last improver in the local ehc_registry,
+        //    using the last state in plan_so_far from the global state_registry as the parent
+        State p_s = state_registry.lookup_state( (plan_so_far.end()-2)->second );
+        OperatorProxy op = task_proxy.get_operators()[(plan_so_far.end()-1)->first];
+        State s = ehc_registry.get_successor_state(
+            p_s,
+            op
+        );
+        SearchNode node = ehc_space.get_node(s);
+        SearchNode p_node = search_space.get_node(p_s);
+        node.open_new_node(p_node, op, get_adjusted_cost(op));
+        brfs.push(s.get_id());
     }
 
-    expand(current_eval_context);
-    return ehc();
-}
+    while ( !brfs.empty() ) {
+        int level_size = brfs.size();
+        while (level_size--) {
+            StateID s_id = brfs.front();
+            brfs.pop();
+            State s = ehc_registry.lookup_state(s_id);
+            SearchNode s_node = ehc_space.get_node(s);
+            s_node.close();
+            statistics.inc_expanded();
 
-SearchStatus EnforcedHillClimbingSearch::ehc() {
-    while (!open_list->empty()) {
-        EdgeOpenListEntry entry = open_list->remove_min();
-        StateID parent_state_id = entry.first;
-        OperatorID last_op_id = entry.second;
-        OperatorProxy last_op = task_proxy.get_operators()[last_op_id];
+            vector<OperatorID> successor_operators;
+            successor_generator.generate_applicable_ops(s, successor_operators);
+            for (OperatorID op_id : successor_operators) {
+                
+                OperatorProxy op = task_proxy.get_operators()[op_id];
+                State state = ehc_registry.get_successor_state(s, op);
+                statistics.inc_generated();
 
-        State parent_state = state_registry.lookup_state(parent_state_id);
-        SearchNode parent_node = search_space.get_node(parent_state);
-
-        // d: distance from initial node in this EHC phase
-        int d = parent_node.get_g() - current_phase_start_g +
-                get_adjusted_cost(last_op);
-
-        if (parent_node.get_real_g() + last_op.get_cost() >= bound)
-            continue;
-
-        State state = state_registry.get_successor_state(parent_state, last_op);
-        statistics.inc_generated();
-
-        SearchNode node = search_space.get_node(state);
-
-        if (node.is_new()) {
-            EvaluationContext eval_context(state, &statistics);
-            reach_state(parent_state, last_op_id, state);
-            statistics.inc_evaluated_states();
-
-            if (eval_context.is_evaluator_value_infinite(evaluator.get())) {
-                node.mark_as_dead_end();
-                statistics.inc_dead_ends();
-                continue;
-            }
-
-            int h = eval_context.get_evaluator_value(evaluator.get());
-            node.open_new_node(
-                parent_node, last_op, get_adjusted_cost(last_op));
-
-            if (h < current_eval_context.get_evaluator_value(evaluator.get())) {
-                ++num_ehc_phases;
-                if (d_counts.count(d) == 0) {
-                    d_counts[d] = make_pair(0, 0);
+                SearchNode node = ehc_space.get_node(state);
+                if (node.is_open() || node.is_dead_end() || node.is_closed()) {
+                    continue;
                 }
-                pair<int, int> &d_pair = d_counts[d];
-                d_pair.first += 1;
-                d_pair.second += statistics.get_expanded() - last_num_expanded;
 
-                current_eval_context = move(eval_context);
-                open_list->clear();
-                current_phase_start_g = node.get_g();
-                return IN_PROGRESS;
-            } else {
-                expand(eval_context);
+                if (node.is_new()) {
+                    node.open_new_node(s_node, op,
+                                    get_adjusted_cost(op));
+                }
+
+                int g = s_node.get_g() + get_adjusted_cost(op);
+                EvaluationContext eval_context(state, g, false, &statistics); 
+                statistics.inc_evaluated_states();
+                
+                // deadends
+                if (eval_context.is_evaluator_value_infinite(evaluator.get())) {
+                    node.mark_as_dead_end();
+                    statistics.inc_dead_ends();
+                    continue;
+                }
+                
+                // goals
+                if (task_properties::is_goal_state(task_proxy, state)) {
+
+                    extend_plan_so_far(state, depth, ehc_space);
+                    vector<OperatorID> plan;
+                    for (unsigned i=1; i<plan_so_far.size(); i++) {
+                        plan.push_back(plan_so_far[i].first);
+                    }
+                    set_plan(plan);
+                    return SOLVED;
+                }
+                
+                // new best heuristic value
+                int h = eval_context.get_evaluator_value(evaluator.get());
+                if (h < current_best_h) {
+
+                    extend_plan_so_far(state, depth, ehc_space);
+                    current_best_h = h;
+                    search_progress.check_progress(eval_context);
+                    return IN_PROGRESS;
+                }
+                brfs.push(state.get_id());
+
             }
         }
+        depth+=1;        
     }
     log << "No solution - FAILED" << endl;
     return FAILED;
@@ -241,57 +165,27 @@ SearchStatus EnforcedHillClimbingSearch::ehc() {
 
 void EnforcedHillClimbingSearch::print_statistics() const {
     statistics.print_detailed_statistics();
-
-    log << "EHC phases: " << num_ehc_phases << endl;
-    assert(num_ehc_phases != 0);
-    log << "Average expansions per EHC phase: "
-        << static_cast<double>(statistics.get_expanded()) / num_ehc_phases
-        << endl;
-
-    for (auto count : d_counts) {
-        int depth = count.first;
-        int phases = count.second.first;
-        assert(phases != 0);
-        int total_expansions = count.second.second;
-        log << "EHC phases of depth " << depth << ": " << phases
-            << " - Avg. Expansions: "
-            << static_cast<double>(total_expansions) / phases << endl;
-    }
 }
 
 class EnforcedHillClimbingSearchFeature
-    : public plugins::TypedFeature<
-          SearchAlgorithm, EnforcedHillClimbingSearch> {
+    : public plugins::TypedFeature<SearchAlgorithm, EnforcedHillClimbingSearch> {
 public:
     EnforcedHillClimbingSearchFeature() : TypedFeature("ehc") {
-        document_title("Lazy enforced hill-climbing");
+        document_title("Enforced hill-climbing");
         document_synopsis("");
 
         add_option<shared_ptr<Evaluator>>("h", "heuristic");
-        add_option<PreferredUsage>(
-            "preferred_usage", "preferred operator usage",
-            "prune_by_preferred");
-        add_list_option<shared_ptr<Evaluator>>(
-            "preferred", "use preferred operators of these evaluators", "[]");
         add_search_algorithm_options_to_feature(*this, "ehc");
     }
 
-    virtual shared_ptr<EnforcedHillClimbingSearch> create_component(
-        const plugins::Options &opts) const override {
+    virtual shared_ptr<EnforcedHillClimbingSearch>
+    create_component(const plugins::Options &opts) const override {
         return plugins::make_shared_from_arg_tuples<EnforcedHillClimbingSearch>(
             opts.get<shared_ptr<Evaluator>>("h"),
-            opts.get<PreferredUsage>("preferred_usage"),
-            opts.get_list<shared_ptr<Evaluator>>("preferred"),
-            get_search_algorithm_arguments_from_options(opts));
+            get_search_algorithm_arguments_from_options(opts)
+        );
     }
 };
 
 static plugins::FeaturePlugin<EnforcedHillClimbingSearchFeature> _plugin;
-
-static plugins::TypedEnumPlugin<PreferredUsage> _enum_plugin(
-    {{"prune_by_preferred",
-      "prune successors achieved by non-preferred operators"},
-     {"rank_preferred_first",
-      "first insert successors achieved by preferred operators, "
-      "then those by non-preferred operators"}});
 }

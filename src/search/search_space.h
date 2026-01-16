@@ -64,6 +64,8 @@ public:
 
     SearchNode get_node(const State &state);
     void trace_path(
+        const State &state, std::vector<OperatorID> &path, int length) const;
+    void trace_path(
         const State &goal_state, std::vector<OperatorID> &path) const;
 
     void dump(const TaskProxy &task_proxy) const;
